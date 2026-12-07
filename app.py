@@ -10,13 +10,16 @@ friendly explanations using IBM watsonx.ai (ibm/granite-4-h-small).
 Features
 --------
 - Proficiency-aware simplification  : Beginner / Intermediate / Advanced
-- Jargon buster                     : key term definitions extracted by the LLM
-- Real-world analogies              : relatable comparisons for abstract concepts
-- Self-check quiz                   : multiple-choice questions to reinforce learning
-- Follow-up Q&A chat                : persistent session-based conversation
-- Input & output guardrails         : length checks, prompt-injection, PII redaction
-- AI ethics display                 : governance principles and academic disclaimer
-- References section                : citations and further-reading links
+- Learning mode selector            : Standard / Exam-Focused / Quick Revision
+- Multilingual output               : English, Hindi, Tamil, Telugu, Marathi, Bengali
+- Before vs. After readability      : Quantitative word, sentence & complexity metrics
+- Agent execution trace             : Transparent 4-step pipeline log
+- Jargon buster & analogies         : Key term definitions and relatable comparisons
+- Self-check quiz                   : Multiple-choice questions to reinforce learning
+- Follow-up Q&A chat                : Context-grounded chat with strict topic guardrail
+- Input & output guardrails         : Length checks, prompt-injection, PII redaction
+- AI ethics & governance            : Governance principles and academic disclaimer
+- References section                : Citations and further-reading links
 """
 
 # -- Standard library ----------------------------------------------------------
@@ -32,9 +35,6 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-# pypdf is imported lazily inside the PDF-extraction helper to keep startup fast
-# and to give a clear error if the package is somehow missing.
-
 # =============================================================================
 # 1.  CONFIGURATION & CREDENTIAL LOADING
 # =============================================================================
@@ -46,6 +46,29 @@ CHAT_API_VERSION = "2024-05-01"
 MAX_INPUT_CHARS = 12_000       # ~3 000 tokens; guard against runaway input
 MAX_OUTPUT_TOKENS = 1_500
 QUIZ_QUESTIONS = 5
+
+SUPPORTED_LANGUAGES = [
+    "English",
+    "Hindi",
+    "Tamil",
+    "Telugu",
+    "Marathi",
+    "Bengali",
+]
+
+LEARNING_MODES = [
+    "Standard Study Guide",
+    "Exam-Focused Notes",
+    "Quick 5-Bullet Revision",
+]
+
+_STOPWORDS = {
+    "about", "above", "after", "again", "against", "among", "because", "before",
+    "between", "could", "during", "every", "first", "found", "given", "having",
+    "however", "other", "should", "since", "still", "their", "there", "these",
+    "thing", "think", "those", "through", "under", "using", "where", "which",
+    "while", "would", "within", "without", "system", "process", "example",
+}
 
 
 def _get_cred(key: str, sidebar_override: Optional[str] = None) -> str:
@@ -72,11 +95,7 @@ def _get_cred(key: str, sidebar_override: Optional[str] = None) -> str:
 # =============================================================================
 
 def _fetch_iam_token(api_key: str) -> dict:
-    """
-    Exchange an IBM Cloud API key for a Bearer token.
-    Returns {"access_token": str, "expires_at": float}.
-    Raises RuntimeError on failure.
-    """
+    """Exchange an IBM Cloud API key for a Bearer token."""
     try:
         resp = requests.post(
             IAM_TOKEN_URL,
@@ -98,11 +117,7 @@ def _fetch_iam_token(api_key: str) -> dict:
 
 
 def get_access_token(api_key: str) -> str:
-    """
-    Return a valid Bearer token, refreshing from IAM when the cached one has
-    expired.  Token is stored in st.session_state so it survives re-runs but
-    is scoped to the browser session.
-    """
+    """Return a valid Bearer token, refreshing from IAM when expired."""
     cache = st.session_state.get("_iam_cache", {})
     if cache.get("api_key") != api_key or time.time() >= cache.get("expires_at", 0):
         token_data = _fetch_iam_token(api_key)
@@ -127,22 +142,7 @@ def call_watsonx(
     max_new_tokens: int = MAX_OUTPUT_TOKENS,
     temperature: float = 0.3,
 ) -> str:
-    """
-    POST to the watsonx.ai chat/completions REST endpoint and return the
-    assistant's reply as a plain string.
-
-    Parameters
-    ----------
-    messages      : OpenAI-style list of {"role": ..., "content": ...} dicts
-    api_key       : IBM Cloud API key
-    project_id    : watsonx.ai project ID
-    base_url      : regional endpoint, e.g. https://us-south.ml.cloud.ibm.com
-    model_id      : model identifier, e.g. ibm/granite-4-h-small
-    max_new_tokens: upper bound on generated tokens
-    temperature   : sampling temperature (lower = more deterministic)
-
-    Raises RuntimeError on HTTP or parsing failure.
-    """
+    """POST to the watsonx.ai chat REST endpoint and return the assistant reply."""
     token = get_access_token(api_key)
     url = f"{base_url.rstrip('/')}/ml/v1/text/chat?version={CHAT_API_VERSION}"
     payload = {
@@ -169,7 +169,6 @@ def call_watsonx(
         )
         resp.raise_for_status()
         data = resp.json()
-        # watsonx chat response: choices[0].message.content
         return data["choices"][0]["message"]["content"].strip()
     except requests.RequestException as exc:
         raise RuntimeError(f"watsonx.ai API error: {exc}") from exc
@@ -181,7 +180,6 @@ def call_watsonx(
 # 4.  INPUT / OUTPUT GUARDRAILS
 # =============================================================================
 
-# Patterns that look like prompt-injection attempts
 _INJECTION_PATTERNS = re.compile(
     r"(ignore\s+(all\s+)?(previous|prior|above)\s+instructions?"
     r"|forget\s+(everything|all)\s+(above|previous)"
@@ -193,16 +191,15 @@ _INJECTION_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
-# Very simple unsafe / adult-content markers
 _UNSAFE_PATTERNS = re.compile(
     r"\b(hack|exploit|malware|ransomware|phishing|child\s+porn"
     r"|bomb\s+making|weapon\s+synthesis)\b",
     re.IGNORECASE,
 )
 
-# PII: email addresses, phone numbers, SSN-like patterns, credit-card-like
 _PII_PATTERNS = [
     (re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"), "[EMAIL REDACTED]"),
+    (re.compile(r"\b(?:\+?91[\s\-.]?)?[6-9]\d{9}\b"), "[PHONE REDACTED]"),
     (re.compile(r"\b(\+?1[\s\-.]?)?\(?\d{3}\)?[\s\-.]?\d{3}[\s\-.]?\d{4}\b"), "[PHONE REDACTED]"),
     (re.compile(r"\b\d{3}[\s\-]\d{2}[\s\-]\d{4}\b"), "[SSN REDACTED]"),
     (re.compile(r"\b(?:\d[ \-]?){13,16}\b"), "[CARD REDACTED]"),
@@ -210,65 +207,125 @@ _PII_PATTERNS = [
 
 
 def sanitize_input(text: str) -> tuple[str, list[str]]:
-    """
-    Validate and clean user-supplied text.
-
-    Returns (sanitized_text, list_of_warnings).
-    Raises ValueError for hard-block conditions.
-    """
+    """Validate and clean user-supplied text. Raises ValueError on hard blocks."""
     warnings: list[str] = []
 
-    # --- length check ---
     if len(text) > MAX_INPUT_CHARS:
         raise ValueError(
             f"Input exceeds the {MAX_INPUT_CHARS:,}-character limit "
             f"({len(text):,} chars).  Please paste a shorter excerpt."
         )
 
-    # --- prompt injection ---
     if _INJECTION_PATTERNS.search(text):
         raise ValueError(
             "⚠️ Potential prompt-injection detected.  "
             "Please submit only academic course content."
         )
 
-    # --- unsafe content ---
     if _UNSAFE_PATTERNS.search(text):
         raise ValueError(
             "⚠️ The input contains potentially unsafe content and cannot be processed."
         )
 
-    # --- PII redaction ---
     for pattern, replacement in _PII_PATTERNS:
         if pattern.search(text):
             text = pattern.sub(replacement, text)
-            warnings.append(
-                f"Personal information was detected and replaced with '{replacement}'."
-            )
+            msg = f"Personal information was detected and replaced with '{replacement}'."
+            if msg not in warnings:
+                warnings.append(msg)
 
     return text, warnings
 
 
 def sanitize_output(text: str) -> str:
-    """
-    Light post-processing on LLM output:
-    - Remove any accidental PII the model might have echoed back.
-    - Strip leading/trailing whitespace.
-    """
+    """Post-process LLM output to remove accidental PII and trim whitespace."""
     for pattern, replacement in _PII_PATTERNS:
         text = pattern.sub(replacement, text)
     return text.strip()
 
 
 # =============================================================================
-# 5.  PDF / TXT EXTRACTION
+# 5.  READABILITY & COMPLEXITY PROFILING (PURE PYTHON)
+# =============================================================================
+
+def _count_syllables(word: str) -> int:
+    """Estimate syllable count for English readability scoring."""
+    word = re.sub(r"[^a-z]", "", word.lower())
+    if not word:
+        return 1
+    vowels = "aeiouy"
+    count = 0
+    prev_vowel = False
+    for ch in word:
+        is_vowel = ch in vowels
+        if is_vowel and not prev_vowel:
+            count += 1
+        prev_vowel = is_vowel
+    if word.endswith("e") and count > 1:
+        count -= 1
+    return max(count, 1)
+
+
+def compute_readability(text: str) -> dict:
+    """Compute word count, sentence length, Flesch Reading Ease, and complex terms."""
+    plain = re.sub(r"[#*`>\-_]+", " ", text)
+    words = re.findall(r"[A-Za-z][A-Za-z0-9\-]*", plain)
+    sentences = [s.strip() for s in re.split(r"[.!?]+", plain) if len(s.strip()) > 3]
+
+    word_count = len(words)
+    sentence_count = max(len(sentences), 1)
+    avg_sentence_len = round(word_count / sentence_count, 1)
+
+    if word_count == 0:
+        return {
+            "word_count": 0,
+            "sentence_count": 0,
+            "avg_words_per_sentence": 0.0,
+            "flesch_score": 0.0,
+            "complexity_label": "N/A (Non-Latin script)",
+            "complex_terms": [],
+        }
+
+    total_syllables = sum(_count_syllables(w) for w in words)
+    flesch = round(
+        206.835 - 1.015 * (word_count / sentence_count) - 84.6 * (total_syllables / word_count),
+        1,
+    )
+    flesch = max(0.0, min(100.0, flesch))
+
+    if flesch < 40:
+        label = "Dense / Technical"
+    elif flesch < 65:
+        label = "Moderate Academic"
+    else:
+        label = "Easy & Accessible"
+
+    seen: set[str] = set()
+    complex_terms: list[str] = []
+    for word in words:
+        lower = word.lower()
+        if len(word) >= 9 and lower not in _STOPWORDS and lower not in seen:
+            seen.add(lower)
+            complex_terms.append(word)
+        if len(complex_terms) >= 8:
+            break
+
+    return {
+        "word_count": word_count,
+        "sentence_count": sentence_count,
+        "avg_words_per_sentence": avg_sentence_len,
+        "flesch_score": flesch,
+        "complexity_label": label,
+        "complex_terms": complex_terms,
+    }
+
+
+# =============================================================================
+# 6.  PDF / TXT EXTRACTION
 # =============================================================================
 
 def extract_text_from_upload(uploaded_file) -> str:
-    """
-    Extract plain text from a Streamlit UploadedFile object.
-    Supports .txt and .pdf.  Returns the extracted string.
-    """
+    """Extract plain text from a Streamlit UploadedFile object (.txt or .pdf)."""
     name = uploaded_file.name.lower()
     raw_bytes = uploaded_file.read()
 
@@ -277,7 +334,7 @@ def extract_text_from_upload(uploaded_file) -> str:
 
     if name.endswith(".pdf"):
         try:
-            from pypdf import PdfReader  # lazy import
+            from pypdf import PdfReader
         except ImportError:
             st.error("pypdf is not installed.  Run: pip install pypdf")
             return ""
@@ -290,7 +347,7 @@ def extract_text_from_upload(uploaded_file) -> str:
 
 
 # =============================================================================
-# 6.  PROMPT BUILDERS
+# 7.  PROMPT BUILDERS
 # =============================================================================
 
 _LEVEL_DESCRIPTIONS = {
@@ -308,6 +365,21 @@ _LEVEL_DESCRIPTIONS = {
     ),
 }
 
+_MODE_INSTRUCTIONS = {
+    "Standard Study Guide": (
+        "Rewrite the content in clear, accessible language suited to the learner's level. "
+        "Use bullet points where helpful. Aim for 150-250 words."
+    ),
+    "Exam-Focused Notes": (
+        "Structure the explanation for university exam preparation: highlight key definitions, "
+        "formulas/rules, common exam pitfalls, and crisp scoring points (150-250 words)."
+    ),
+    "Quick 5-Bullet Revision": (
+        "Summarize the entire topic into exactly 5 short, high-impact revision bullets that a "
+        "student can memorize in 60 seconds."
+    ),
+}
+
 SYSTEM_PROMPT = (
     "You are an expert educational AI assistant committed to making complex academic "
     "content accessible, accurate, and engaging.  You follow IBM AI Ethics principles: "
@@ -316,11 +388,22 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_simplification_messages(content: str, level: str) -> list[dict]:
+def build_simplification_messages(
+    content: str,
+    level: str,
+    language: str,
+    learning_mode: str,
+    detected_terms: list[str],
+) -> list[dict]:
     audience = _LEVEL_DESCRIPTIONS.get(level, _LEVEL_DESCRIPTIONS["Intermediate"])
+    mode_guide = _MODE_INSTRUCTIONS.get(learning_mode, _MODE_INSTRUCTIONS["Standard Study Guide"])
+    terms_hint = ", ".join(detected_terms) if detected_terms else "key technical terms in the text"
+
     user_msg = textwrap.dedent(f"""
         You are helping a {level}-level learner understand the following academic content.
         Your audience is {audience}
+        Write your entire response in {language}. (Keep the exact English markdown headings below so the UI can parse them cleanly.)
+        Detected dense terms to clarify: {terms_hint}
 
         ACADEMIC CONTENT:
         \"\"\"
@@ -330,19 +413,18 @@ def build_simplification_messages(content: str, level: str) -> list[dict]:
         Provide ONLY the following four clearly labelled sections -- do not add anything else:
 
         ## 📖 Simplified Explanation
-        Rewrite the content in clear, accessible language suited to the learner's level.
-        Use bullet points where helpful.  Aim for 150-300 words.
+        {mode_guide}
 
         ## 🔑 Jargon Buster
         List 5-8 key technical terms from the content.  For each term provide:
-        **Term**: one-sentence plain-language definition.
+        **Term**: one-sentence plain-language definition in {language}.
 
         ## 🌍 Real-World Analogies
-        Give 2-3 concrete, relatable analogies or examples that help the learner
+        Give 2-3 concrete, relatable analogies or examples in {language} that help the learner
         connect the abstract concepts to everyday experience.
 
         ## ✅ Self-Check Quiz
-        Write exactly {QUIZ_QUESTIONS} multiple-choice questions to test understanding.
+        Write exactly {QUIZ_QUESTIONS} multiple-choice questions in {language} to test understanding.
         Format each question as:
         Q1. <question text>
         A) <option>  B) <option>  C) <option>  D) <option>
@@ -358,24 +440,33 @@ def build_simplification_messages(content: str, level: str) -> list[dict]:
 def build_chat_messages(
     original_content: str,
     level: str,
+    language: str,
     conversation_history: list[dict],
     new_question: str,
 ) -> list[dict]:
-    context_msg = textwrap.dedent(f"""
-        The learner ({level} level) is asking follow-up questions about the
-        academic content below.  Answer concisely (100-200 words), at the
-        appropriate level, and refuse any question unrelated to the content.
+    strict_tutor_prompt = textwrap.dedent(f"""
+        {SYSTEM_PROMPT}
 
-        ORIGINAL CONTENT EXCERPT (first 1500 chars):
+        STRICT GUARDRAIL POLICY:
+        You are a dedicated Follow-up Academic Tutor ONLY for the provided course material below.
+        - Answer in {language} at a {level} level (100-180 words).
+        - If the user's question is unrelated to the provided academic material (for example: sports,
+          cricket, movies, celebrities, news, weather, politics, or random trivia), you MUST NOT
+          answer it or discuss your training data. Instead, reply ONLY with:
+          "I can only answer questions related to the academic material you simplified. Please ask a question about the current topic."
+    """).strip()
+
+    context_msg = textwrap.dedent(f"""
+        COURSE MATERIAL REFERENCE:
         \"\"\"
-        {original_content[:1500]}
+        {original_content[:4000]}
         \"\"\"
     """).strip()
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": strict_tutor_prompt},
         {"role": "user", "content": context_msg},
-        {"role": "assistant", "content": "Understood. I'll answer questions about this content."},
+        {"role": "assistant", "content": f"Understood. I will answer {level}-level questions about this course material in {language} and decline off-topic queries."},
     ]
     messages.extend(conversation_history)
     messages.append({"role": "user", "content": new_question})
@@ -383,14 +474,11 @@ def build_chat_messages(
 
 
 # =============================================================================
-# 7.  STREAMLIT UI  -- HELPERS
+# 8.  STREAMLIT UI  -- HELPERS
 # =============================================================================
 
 def render_sidebar() -> dict:
-    """
-    Render the sidebar and return a dict with all resolved credentials and
-    model configuration.
-    """
+    """Render sidebar controls and return resolved credentials and options."""
     with st.sidebar:
         st.image(
             "https://upload.wikimedia.org/wikipedia/commons/5/51/IBM_logo.svg",
@@ -429,6 +517,22 @@ def render_sidebar() -> dict:
             label_visibility="collapsed",
         )
 
+        st.markdown("**Learning Mode**")
+        learning_mode = st.selectbox(
+            "Select output format:",
+            options=LEARNING_MODES,
+            index=0,
+            label_visibility="collapsed",
+        )
+
+        st.markdown("**Output Language**")
+        output_language = st.selectbox(
+            "Select target language:",
+            options=SUPPORTED_LANGUAGES,
+            index=0,
+            label_visibility="collapsed",
+        )
+
         st.divider()
         st.markdown("### 🧭 AI Ethics & Governance")
         st.info(
@@ -445,7 +549,6 @@ def render_sidebar() -> dict:
         st.divider()
         st.caption("Course Content Simplification Agent  \nIBM SkillsBuild AICTE-2026 · PS-19")
 
-    # Resolve credentials
     creds = {
         "api_key": _get_cred("WATSONX_APIKEY", ov_key if "ov_key" in st.session_state else ""),
         "project_id": _get_cred("WATSONX_PROJECT_ID", ov_project if "ov_project" in st.session_state else ""),
@@ -454,8 +557,9 @@ def render_sidebar() -> dict:
         "temperature": temperature,
         "max_tokens": max_tokens,
         "level": level,
+        "learning_mode": learning_mode,
+        "output_language": output_language,
     }
-    # Defaults
     if not creds["base_url"]:
         creds["base_url"] = "https://us-south.ml.cloud.ibm.com"
     if not creds["model_id"]:
@@ -481,7 +585,7 @@ def render_header():
                 📚 Course Content Simplification Agent
             </h1>
             <p style="color: #a6c8ff; margin: 0; font-size: 1rem;">
-                Adaptive Learning Assistant &nbsp;·&nbsp; Powered by IBM watsonx.ai
+                Adaptive Learning Assistant &nbsp;·&nbsp; IBM SkillsBuild AICTE-2026 (PS-19) &nbsp;·&nbsp; Powered by IBM watsonx.ai
             </p>
         </div>
         """,
@@ -527,8 +631,20 @@ def render_references():
         )
 
 
+def _extract_explanation_body(result_md: str) -> str:
+    """Extract only the Simplified Explanation section for fair readability comparison."""
+    marker = "## 📖 Simplified Explanation"
+    if marker not in result_md:
+        return result_md
+    after = result_md.split(marker, 1)[1]
+    for next_hdr in ("## 🔑 Jargon Buster", "## 🌍 Real-World Analogies", "## ✅ Self-Check Quiz"):
+        if next_hdr in after:
+            after = after.split(next_hdr, 1)[0]
+    return after.strip()
+
+
 # =============================================================================
-# 8.  MAIN APPLICATION
+# 9.  MAIN APPLICATION
 # =============================================================================
 
 def main():
@@ -539,25 +655,25 @@ def main():
         initial_sidebar_state="expanded",
     )
 
-    # -- Session-state initialisation -----------------------------------------
     defaults = {
         "simplification_result": None,
         "original_content": "",
-        "chat_history": [],       # list of {"role": "user"|"assistant", "content": str}
+        "chat_history": [],
         "last_level": None,
+        "last_language": "English",
+        "last_mode": "Standard Study Guide",
+        "before_stats": None,
+        "after_stats": None,
+        "agent_trace": [],
     }
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
 
-    # -- Sidebar --------------------------------------------------------------
     creds = render_sidebar()
-
-    # -- Header ---------------------------------------------------------------
     render_header()
     render_disclaimer()
 
-    # -- Credential gate ------------------------------------------------------
     if not _credentials_complete(creds):
         st.info(
             "👈  Please enter your **WATSONX_APIKEY** and **WATSONX_PROJECT_ID** in the "
@@ -566,9 +682,6 @@ def main():
         )
         st.stop()
 
-    # -----------------------------------------------------------------------
-    # TAB LAYOUT
-    # -----------------------------------------------------------------------
     tab_input, tab_result, tab_chat = st.tabs(
         ["📥 Input Content", "📊 Simplification Results", "💬 Follow-up Q&A"]
     )
@@ -610,9 +723,9 @@ def main():
 
         st.markdown(
             f"**Selected Proficiency Level:** `{creds['level']}`  \n"
-            f"**Model:** `{creds['model_id']}`  \n"
-            f"**Temperature:** `{creds['temperature']}`  \n"
-            f"**Max Tokens:** `{creds['max_tokens']}`"
+            f"**Learning Mode:** `{creds['learning_mode']}`  \n"
+            f"**Output Language:** `{creds['output_language']}`  \n"
+            f"**Model:** `{creds['model_id']}`"
         )
 
         run_btn = st.button(
@@ -622,7 +735,8 @@ def main():
         )
 
         if run_btn:
-            # -- Gather raw content ------------------------------------------
+            trace_log: list[str] = []
+
             raw_content = ""
             if uploaded_file:
                 with st.spinner("Extracting text from file…"):
@@ -634,7 +748,7 @@ def main():
                 st.error("Please paste some text or upload a PDF/TXT file before running.")
                 st.stop()
 
-            # -- Guardrails -------------------------------------------------
+            # Step 1: Input Guardrails
             try:
                 cleaned_content, input_warnings = sanitize_input(raw_content)
             except ValueError as exc:
@@ -644,10 +758,28 @@ def main():
             for w in input_warnings:
                 st.warning(w, icon="🔒")
 
-            # -- Call watsonx.ai --------------------------------------------
-            with st.spinner("🤖 Calling IBM watsonx.ai -- please wait…"):
+            trace_log.append(
+                f"Step 1/4 — Input Guardrails passed ({len(cleaned_content):,} chars, "
+                f"prompt-injection & unsafe checks clear, PII checks: {len(input_warnings)} warning(s))."
+            )
+
+            # Step 2: Complexity & Jargon Analysis
+            before_stats = compute_readability(cleaned_content)
+            trace_log.append(
+                f"Step 2/4 — Complexity Analyzer profiled input as '{before_stats['complexity_label']}' "
+                f"(Flesch Ease: {before_stats['flesch_score']}, avg {before_stats['avg_words_per_sentence']} words/sentence)."
+            )
+
+            # Step 3: IBM Granite Adaptation
+            with st.spinner("🤖 Running Agentic Simplifier with IBM watsonx.ai…"):
                 try:
-                    messages = build_simplification_messages(cleaned_content, creds["level"])
+                    messages = build_simplification_messages(
+                        content=cleaned_content,
+                        level=creds["level"],
+                        language=creds["output_language"],
+                        learning_mode=creds["learning_mode"],
+                        detected_terms=before_stats["complex_terms"],
+                    )
                     raw_output = call_watsonx(
                         messages=messages,
                         api_key=creds["api_key"],
@@ -657,16 +789,31 @@ def main():
                         max_new_tokens=creds["max_tokens"],
                         temperature=creds["temperature"],
                     )
+                    trace_log.append(
+                        f"Step 3/4 — IBM Granite ({creds['model_id']}) generated '{creds['learning_mode']}' "
+                        f"for {creds['level']} level in {creds['output_language']}."
+                    )
+
+                    # Step 4: Output Guardrail & Post-Processing
                     result = sanitize_output(raw_output)
+                    explanation_only = _extract_explanation_body(result)
+                    after_stats = compute_readability(explanation_only)
+                    trace_log.append(
+                        "Step 4/4 — Output Guardrail verified (PII re-scan complete, Academic Disclaimer attached)."
+                    )
                 except RuntimeError as exc:
                     st.error(f"**API Error:** {exc}")
                     st.stop()
 
-            # -- Persist to session state -----------------------------------
             st.session_state["simplification_result"] = result
             st.session_state["original_content"] = cleaned_content
             st.session_state["chat_history"] = []
             st.session_state["last_level"] = creds["level"]
+            st.session_state["last_language"] = creds["output_language"]
+            st.session_state["last_mode"] = creds["learning_mode"]
+            st.session_state["before_stats"] = before_stats
+            st.session_state["after_stats"] = after_stats
+            st.session_state["agent_trace"] = trace_log
 
             st.success("✅ Content simplified!  Switch to the **Simplification Results** tab.")
 
@@ -679,16 +826,68 @@ def main():
             st.info("No results yet.  Go to **📥 Input Content** and click **Simplify Content**.")
         else:
             level_badge = st.session_state.get("last_level", "--")
+            lang_badge = st.session_state.get("last_language", "English")
+            mode_badge = st.session_state.get("last_mode", "Standard Study Guide")
             st.markdown(
-                f"<span style='background:#0f62fe;color:white;padding:3px 10px;"
-                f"border-radius:12px;font-size:0.8rem;'>Level: {level_badge}</span>",
+                f"<span style='background:#0f62fe;color:white;padding:4px 10px;"
+                f"border-radius:12px;font-size:0.82rem;margin-right:6px;'>Level: {level_badge}</span>"
+                f"<span style='background:#0043ce;color:white;padding:4px 10px;"
+                f"border-radius:12px;font-size:0.82rem;margin-right:6px;'>Mode: {mode_badge}</span>"
+                f"<span style='background:#393939;color:white;padding:4px 10px;"
+                f"border-radius:12px;font-size:0.82rem;'>Language: {lang_badge}</span>",
                 unsafe_allow_html=True,
             )
             st.markdown("")
 
-            # -- Render sections --------------------------------------------
-            # We split the LLM output at known section headers and display each
-            # in its own styled expander so the UI stays readable.
+            # -- Before vs. After Readability Comparison ----------------------
+            before_stats = st.session_state.get("before_stats")
+            after_stats = st.session_state.get("after_stats")
+            if before_stats and after_stats:
+                st.markdown("#### 📈 Before vs. After Readability Comparison")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric(
+                    "Original Avg Words/Sentence",
+                    before_stats["avg_words_per_sentence"],
+                )
+                if lang_badge == "English" and after_stats["word_count"] > 0:
+                    sent_delta = round(
+                        after_stats["avg_words_per_sentence"] - before_stats["avg_words_per_sentence"],
+                        1,
+                    )
+                    ease_delta = round(after_stats["flesch_score"] - before_stats["flesch_score"], 1)
+                    m2.metric(
+                        "Simplified Avg Words/Sentence",
+                        after_stats["avg_words_per_sentence"],
+                        delta=f"{sent_delta} words",
+                        delta_color="inverse",
+                    )
+                    m3.metric(
+                        "Readability Ease (Before)",
+                        f"{before_stats['flesch_score']} / 100",
+                        help="Higher Flesch Reading Ease means simpler, easier-to-read text.",
+                    )
+                    m4.metric(
+                        "Readability Ease (After)",
+                        f"{after_stats['flesch_score']} / 100",
+                        delta=f"{ease_delta:+.1f} pts",
+                    )
+                else:
+                    m2.metric("Original Complexity", before_stats["complexity_label"])
+                    m3.metric("Original Word Count", before_stats["word_count"])
+                    m4.metric("Output Language", lang_badge)
+
+            # -- Agent Execution Trace ----------------------------------------
+            trace_steps = st.session_state.get("agent_trace", [])
+            if trace_steps:
+                with st.expander("🔍 Agent Execution Trace (4 Steps)", expanded=False):
+                    for step in trace_steps:
+                        st.markdown(f"- {step}")
+                    if before_stats and before_stats.get("complex_terms"):
+                        st.caption(
+                            "Detected technical terms: " + ", ".join(before_stats["complex_terms"])
+                        )
+
+            # -- Render sections ----------------------------------------------
             section_headers = [
                 "## 📖 Simplified Explanation",
                 "## 🔑 Jargon Buster",
@@ -714,14 +913,14 @@ def main():
                     with st.expander(header.replace("## ", ""), expanded=True):
                         st.markdown(body)
             else:
-                # Fallback: display raw output if parsing fails
                 st.markdown(result)
 
             st.divider()
+            safe_level = str(level_badge).lower()
             st.download_button(
-                "⬇️ Download Results (Markdown)",
-                data=result,
-                file_name="simplified_content.md",
+                "⬇️ Download Study Guide (Markdown)",
+                data=f"# Course Content Simplification ({level_badge} · {mode_badge})\n\n{result}\n",
+                file_name=f"simplified_study_guide_{safe_level}.md",
                 mime="text/markdown",
                 use_container_width=True,
             )
@@ -738,18 +937,15 @@ def main():
             st.subheader("💬 Ask Follow-up Questions")
             st.caption(
                 "Chat with the AI about the content you simplified.  "
-                "Questions unrelated to the content will be politely declined."
+                "Off-topic questions unrelated to your course material are blocked by guardrails."
             )
 
-            # Display history
             for msg in st.session_state["chat_history"]:
                 with st.chat_message(msg["role"]):
                     st.markdown(msg["content"])
 
-            # Input
             user_q = st.chat_input("Ask a question about the content…")
             if user_q:
-                # Guardrails on the question
                 try:
                     clean_q, q_warnings = sanitize_input(user_q)
                 except ValueError as exc:
@@ -759,20 +955,19 @@ def main():
                 for w in q_warnings:
                     st.warning(w, icon="🔒")
 
-                # Display user message immediately
                 with st.chat_message("user"):
                     st.markdown(clean_q)
                 st.session_state["chat_history"].append(
                     {"role": "user", "content": clean_q}
                 )
 
-                # Get AI response
                 with st.chat_message("assistant"):
                     with st.spinner("Thinking…"):
                         try:
                             msgs = build_chat_messages(
                                 original_content=st.session_state["original_content"],
                                 level=st.session_state.get("last_level", "Intermediate"),
+                                language=st.session_state.get("last_language", "English"),
                                 conversation_history=st.session_state["chat_history"][:-1],
                                 new_question=clean_q,
                             )
@@ -828,10 +1023,6 @@ def main():
             """
         )
 
-
-# =============================================================================
-# ENTRY POINT
-# =============================================================================
 
 if __name__ == "__main__":
     main()
